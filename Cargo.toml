@@ -1,0 +1,3 @@
+[workspace]
+members = ["online-node", "online-protocol"]
+resolver = "2"

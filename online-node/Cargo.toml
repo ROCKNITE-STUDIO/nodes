@@ -1,0 +1,20 @@
+[package]
+name = "online-node"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+libc = "0.2"
+online-protocol = { path = "../online-protocol" }
+axum = { version = "0.8", features = ["macros", "ws"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rand = "0.8"
+dotenvy = "0.15"
+sha2 = "0.10"
