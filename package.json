@@ -1,0 +1,20 @@
+{
+  "name": "rocknite-online-node",
+  "version": "0.1.0",
+  "description": "Node de ROCKNITE-ONLINE V2 en Node.js (dépendance optionnelle : cloudflared pour le tunnel) : relay WS clients + canal de contrôle MAIN. Version parallèle du node Rust.",
+  "private": true,
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "SEE LICENSE IN LICENSE",
+  "optionalDependencies": {
+    "cloudflared": "^0.7.3",
+    "ws": "^8.18.0",
+    "bufferutil": "^4.0.8"
+  }
+}

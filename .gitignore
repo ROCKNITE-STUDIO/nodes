@@ -1,0 +1,8 @@
+.env
+.env.*
+!.env.example
+service.config.env
+node_modules/
+target/
+*.log
+*.db
