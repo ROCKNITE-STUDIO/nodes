@@ -8,6 +8,17 @@ Pour apparaître dans les listes publiques, un node communautaire doit annoncer 
 
 For public discovery, advertise a public DNS name over WSS or HTTPS on port 443 with a valid certificate and route /ws to the node. MAIN checks the node ID and a matching pong before listing it. Local examples are for development. Checks do not require the HTTP status API.
 
+## MAIN
+
+Les adresses suivantes sont déjà dans `.env.example`. Configurez `NODE_ID`, `NODE_KEY`, `NODE_REGION` et `NODE_URL` avant le premier démarrage.
+
+The following endpoints are already in `.env.example`. Set `NODE_ID`, `NODE_KEY`, `NODE_REGION` and `NODE_URL` before first startup.
+
+```dotenv
+MAIN_CONTROL_URL=wss://online-services.rocknite-studio.com/v1/online/control
+MAIN_VALIDATE_URL=https://online-services.rocknite-studio.com/v1/online/internal/validate-session
+```
+
 ## Français — Installation
 
 Prérequis : Rust stable et Cargo. Depuis la racine :
@@ -26,11 +37,11 @@ Requirements: stable Rust and Cargo. From the repository root, copy the example 
 
 ## Français — Configuration et sécurité
 
-Copier `.env.example` vers `.env` et définir un ID unique, la région autorisée et l'URL publique du node. Générer une clé stable avec `openssl rand -hex 32`. Les clés non enregistrées sont communautaires, jamais officielles. Une clé générée automatiquement n'est pas persistante. L'exemple utilise un MAIN local pour les tests ; demander les URLs de contrôle et de validation publiques à ROCKNITE-STUDIO avant une connexion au service réel. Pour un MAIN distant, utiliser WSS/HTTPS. Pour servir les clients en WSS, installer un proxy TLS devant le listener local. Ne jamais transmettre un token de compte au node ; utiliser uniquement un token de session ONLINE. Les nodes WS/HTTP sont masqués par défaut et ne servent jamais de secours automatiques. Ne jamais commiter `.env`, les clés ou les données joueurs. Les opérateurs ont accès au trafic de leur node : ne lui envoyer aucune donnée privée inutile.
+Copier `.env.example` vers `.env` et définir un ID unique, la région autorisée et l'URL publique du node. Générer une clé stable avec `openssl rand -hex 32`. Les clés non enregistrées sont communautaires, jamais officielles. Une clé générée automatiquement n'est pas persistante. Les deux adresses de MAIN sont préconfigurées pour la production. La validation requiert la clé du node connecté (`X-Node-Key`). Pour tester en local, remplacez les deux adresses avant le démarrage. Pour servir les clients en WSS, installer un proxy TLS devant le listener local. Ne jamais transmettre un token de compte au node ; utiliser uniquement un token de session ONLINE. Les nodes WS/HTTP sont masqués par défaut et ne servent jamais de secours automatiques. Ne jamais commiter `.env`, les clés ou les données joueurs. Les opérateurs ont accès au trafic de leur node : ne lui envoyer aucune donnée privée inutile.
 
 ## English — Configuration and security
 
-Copy `.env.example` to `.env` and set a unique ID, allowed region and public node URL. Generate a persistent key with `openssl rand -hex 32`. Unregistered keys are community keys, never official. Auto-generated keys are ephemeral. The example uses a local MAIN for testing; ask ROCKNITE-STUDIO for the public control and validation URLs before connecting to the live service. Remote MAIN endpoints require WSS/HTTPS. To serve clients over WSS, put a TLS reverse proxy in front of the local listener. Never send account tokens to a node; use ONLINE session tokens only. WS/HTTP nodes are hidden by default and never automatic fallbacks. Never commit `.env`, keys or player data. Operators can see traffic on their own nodes; do not send unnecessary private data.
+Copy `.env.example` to `.env` and set a unique ID, allowed region and public node URL. Generate a persistent key with `openssl rand -hex 32`. Unregistered keys are community keys, never official. Auto-generated keys are ephemeral. Both MAIN endpoints are preconfigured for production. Validation requires the connected node’s key (`X-Node-Key`). For local testing, replace both URLs before startup. To serve clients over WSS, put a TLS reverse proxy in front of the local listener. Never send account tokens to a node; use ONLINE session tokens only. WS/HTTP nodes are hidden by default and never automatic fallbacks. Never commit `.env`, keys or player data. Operators can see traffic on their own nodes; do not send unnecessary private data.
 
 Protocole de relais / Relay protocol: [RELAY.md](RELAY.md).
 
