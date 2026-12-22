@@ -48,3 +48,9 @@ Protocole de relais / Relay protocol: [RELAY.md](RELAY.md).
 ## Licence / License
 
 Copyright © 2026 ROCKNITE-STUDIO & Satanas1275. [Original source / Source originale](https://github.com/ROCKNITE-STUDIO/nodes). See / Voir [LICENSE](LICENSE). Commercial use is permitted, but selling the software or charging for node access requires explicit written permission. Utilisation commerciale autorisée, mais revente du logiciel ou accès payant au node soumis à autorisation écrite explicite. Free redistribution must retain the license and attribution / La redistribution gratuite doit conserver la licence et les crédits.
+
+## Protocole de jeu / Game protocol
+
+- [Salons P2P et hôte unique / P2P and hosted lobbies](LOBBIES.md)
+- [Chat, voix et modération / Chat, voice and moderation](LOBBY_CHAT.md)
+- [Préavis d’arrêt et de redémarrage / Shutdown and restart notices](NODE_STATUS.md)

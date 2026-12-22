@@ -90,7 +90,7 @@ function newBatcher({ lobbies, hz }) {
             const jsonItems = [];
             const binItems = [];
             for (const it of list) {
-                if (it.uid === uid || members.get(it.uid) !== it.source) continue; // exclude departed/replaced sender
+                if (it.uid === uid || members.get(it.uid) !== it.source || !lobbies.routes(lobbyId, it.uid, uid)) continue; // exclude departed/replaced sender
                 if (it.json !== null) jsonItems.push(it);
                 else if (caps.binary && typeof tx.sendBinary === 'function') binItems.push(it);
             }

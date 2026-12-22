@@ -299,6 +299,13 @@ function newMainApi({ config, metrics }) {
          * la réponse de MAIN nomme le jeu réellement lié à la session.
          * @returns {Promise<{valid, player_uid, username, lobby_class, game_id, expires_at, global_restriction}>}
          */
+        async redeemInvite(token, gameId, id) {
+            const url = new URL('redeem-invite', config.main_validate_url);
+            const response = await httpPostJson(url.href, { token, node_id: config.node_id, game_id: gameId, id },
+                { 'X-Node-Key': config.key });
+            if (!Array.isArray(response?.data) || response.data.length !== 2) throw new Error('Invitation invalide');
+            return response.data;
+        },
         async validate(token, gameId) {
             const key = hashKey(token, gameId);
             const cached = cache.get(key);

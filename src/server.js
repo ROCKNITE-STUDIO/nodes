@@ -5,6 +5,7 @@
 // Rust (online-node/src/client_server.rs), même jeu de messages protocole.
 // ─────────────────────────────────────────────────────────────────────────────
 
+const { createHash } = require('node:crypto');
 const { WebSocketServer } = require('./ws');
 const { newLobbyManager, newId } = require('./lobby');
 const { newBatcher } = require('./batcher');
@@ -230,6 +231,25 @@ async function onMessage(ctx, text) {
             return opAuth(ctx, parsed);
         case 'join':
             return opJoin(ctx, parsed);
+        case 'chat': {
+            const error = ctx.state.lobbies.chat(ctx.uid, txFor(ctx), parsed.payload);
+            if (error) return replyError(ctx, error, 'Message de chat refusé');
+            return;
+        }
+        case 'list_bans':
+        case 'unban_player':
+        case 'ban_voice':
+        case 'unban_voice':
+        case 'ban_chat':
+        case 'unban_chat':
+        case 'update_lobby':
+        case 'kick_player':
+        case 'ban_player': {
+            const error = ctx.state.lobbies.manage(ctx.uid, txFor(ctx), parsed.op, parsed.payload);
+            if (error) return replyError(ctx, error, 'Commande de lobby refusée');
+            ctx.state.gaugeSet(ctx.state.lobbies.totalPlayers());
+            return;
+        }
         case 'create_lobby':
             return opCreateLobby(ctx, parsed);
         case 'leave':
@@ -272,8 +292,13 @@ function opHello(ctx, parsed) {
     }
     ctx.hello = hello;
     if (!ctx.uid) {
-        ctx.uid = uidForAnonymous();
-        ctx.username = `joueur-${ctx.uid.slice(5)}`;
+        const key = hello.guest_key;
+        // The private per-node key is never part of a public player record.
+        ctx.uid = typeof key === 'string' && /^[0-9a-f]{64}$/.test(key)
+            ? 'anon_' + createHash('sha256').update(key).digest('hex').slice(0, 32)
+            : uidForAnonymous();
+        delete hello.guest_key;
+        ctx.username = `joueur-${ctx.uid.slice(5, 21)}`;
     }
     const ack = {
         node_id: ctx.state.config.node_id,
@@ -289,6 +314,13 @@ function opHello(ctx, parsed) {
             batch: hello.batch === true && !!ctx.state.batcher,
         };
         ack.caps = { ...ctx.caps, batch_hz: ctx.state.config.batch_hz };
+    }
+    if (hello.lobby_controls === true) {
+        ack.lobby_controls = true;
+        ack.chat_v1 = hello.chat_v1 === true;
+        ctx.caps.voice = hello.voice_v1 === true && ctx.state.binarySupported;
+        ack.voice_v1 = ctx.caps.voice;
+        ack.moderation_v1 = true;
     }
     return send(ctx, env('hello_ack', ack));
 }
@@ -380,8 +412,20 @@ async function opJoin(ctx, parsed) {
     const roomId = join.room_id && typeof join.room_id === 'string' ? join.room_id : null;
 
     let result;
-    const allowed = (c) => c === 'crack' || c === 'cheater' || ctx.identity?.class === c;
-    if (code) {
+    const allowed = (c, mode) => (!mode || ctx.hello.lobby_controls === true) &&
+        (c === 'crack' || c === 'cheater' || ctx.identity?.class === c);
+    if (typeof join.code === 'string' && join.code.startsWith('invite:')) {
+        const id = join.code.slice(7);
+        const identity = ctx.identity;
+        if (!identity?.delegatedSession || id.length !== 36) return replyError(ctx, 'invalid_invite', 'Invitation invalide');
+        try {
+            const [room, sender] = await ctx.state.mainApi.redeemInvite(identity.delegatedSession, gameId, id);
+            if (identity !== ctx.identity || ctx.closed || identity.expires_at <= unixNow()) return;
+            result = ctx.state.lobbies.joinInvited(room, sender, gameId, born.uid, born.username, txFor(ctx), allowed);
+        } catch {
+            return replyError(ctx, 'invalid_invite', 'Invitation indisponible');
+        }
+    } else if (code) {
         result = ctx.state.lobbies.joinByCode(code, gameId, born.uid, born.username, txFor(ctx), allowed);
     } else if (roomId) {
         result = ctx.state.lobbies.joinSpecific(roomId, gameId, born.uid, born.username, txFor(ctx), allowed);
@@ -408,6 +452,7 @@ async function opJoin(ctx, parsed) {
         ctx.state.metrics.inc('connectionsRejected');
         return replyError(ctx, 'lobby_full', 'lobby complet sur ce node');
     }
+    if (result.error === 'lobby_banned') return replyError(ctx, 'lobby_banned', 'Exclu de ce lobby');
     if (result.error === 'not_found') {
         ctx.state.metrics.inc('connectionsRejected');
         return replyError(ctx, 'lobby_not_found', 'lobby introuvable (code ou identifiant invalide)');
@@ -449,6 +494,7 @@ async function opJoin(ctx, parsed) {
         rules: result.outcome.rules,
     }));
 
+    ctx.state.lobbies.notify(ctx.currentLobby, ctx.uid);
     ctx.state.lobbies.broadcastTo(result.outcome.lobby_id, ctx.uid, {
         v: 1,
         op: 'player_joined',
@@ -488,6 +534,12 @@ async function opCreateLobby(ctx, parsed) {
         return replyError(ctx, 'bad_create_lobby', 'payload create_lobby invalide');
     }
 
+    const managed = ctx.hello.lobby_controls === true;
+    if (managed && ((req.mode !== undefined && !['p2p', 'host'].includes(req.mode)) ||
+        (req.name !== undefined && !ctx.state.lobbies.validName(req.name)) ||
+        (req.public !== undefined && typeof req.public !== 'boolean'))) {
+        return replyError(ctx, 'bad_create_lobby', 'Options de lobby invalides');
+    }
     const gameId = resolveGameId(ctx, req.game_id);
     if (gameId === null) return;
 
@@ -540,6 +592,7 @@ async function opCreateLobby(ctx, parsed) {
     ctx.uid = born.uid;
     ctx.username = born.username;
     ctx.currentLobby = result.outcome.lobby_id;
+    if (managed) ctx.state.lobbies.configure(ctx.currentLobby, ctx.uid, req.mode || 'p2p', (req.name || '').trim(), ctx.hello.chat_v1 === true, req.share_code === true, ctx.caps.voice === true);
 
     // Preuve du créateur attachée à son entrée : servie aux joueurs suivants.
     ctx.state.lobbies.setEntitlements(ctx.uid, entitlements);
@@ -568,6 +621,7 @@ async function opCreateLobby(ctx, parsed) {
         rules: result.outcome.rules,
     }));
 
+    ctx.state.lobbies.notify(ctx.currentLobby, ctx.uid);
     ctx.state.lobbies.broadcastTo(result.outcome.lobby_id, ctx.uid, {
         v: 1,
         op: 'player_joined',
@@ -591,7 +645,7 @@ function bornIdentity(ctx, rawNick) {
     if (ctx.identity) return { uid: ctx.identity.uid, username: ctx.identity.username };
     if (!ctx.uid) {
         ctx.uid = uidForAnonymous();
-        ctx.username = `joueur-${ctx.uid.slice(5)}`;
+        ctx.username = `joueur-${ctx.uid.slice(5, 21)}`;
     }
     const nick = normalizeNickname(rawNick);
     if (nick) ctx.username = nick;
@@ -644,6 +698,15 @@ function opRelay(ctx, parsed) {
     ctx.state.metrics.inc('relayMessages');
     ctx.state.metrics.inc('relayBytes', rawLen);
 
+    if (ctx.state.lobbies.dedicatedVoice(lobbyId) && (relay.data?.t === 'opus16' ||
+        (relay.data?.t === 'multi_forward' && relay.data.packet?.t === 'opus16'))) {
+        return; // the dedicated voice channel is the only allowed audio source
+    }
+    if (ctx.state.lobbies.dedicatedChat(lobbyId) && (relay.data?.t === 'chat' ||
+        (relay.data?.t === 'multi_forward' && relay.data.packet?.t === 'chat'))) {
+        return replyError(ctx, 'use_chat', 'Utilisez la commande chat');
+    }
+
     // Message « état » marqué `batch: true` → dernier message par
     // émetteur et par tick, diffusé par le batcher.
     if (ctx.state.batcher && ctx.caps.batch && relay.batch === true) {
@@ -656,12 +719,18 @@ function opRelay(ctx, parsed) {
     const out =
         `{"v":1,"op":"data_relay","payload":{"lobby_id":${JSON.stringify(lobbyId)},` +
         `"from":${JSON.stringify(ctx.uid)},"data":${dataJson}}}`;
-    ctx.state.lobbies.broadcastRaw(lobbyId, ctx.uid, out);
+    ctx.state.lobbies.broadcastRaw(lobbyId, ctx.uid, out, true);
 }
 
 /** Trame binaire entrante (relay binaire négocié au `hello`) : voir binary.js. */
 function onBinary(ctx, buf) {
     if (ctx.closed || (ctx.identity && ctx.identity.expires_at <= unixNow())) { ctx.ws.close(); return; }
+    if (buf[0] === BIN.VOICE && ctx.caps.voice) {
+        if (buf.length - 1 <= ctx.state.config.max_relay_bytes) {
+            ctx.state.lobbies.voice(ctx.currentLobby, ctx.uid, txFor(ctx), buf.subarray(1));
+        }
+        return;
+    }
     if (!ctx.caps.binary) {
         return replyError(ctx, 'binary_not_negotiated', 'relay binaire non négocié (hello.binary)');
     }

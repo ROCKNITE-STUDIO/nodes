@@ -7,6 +7,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 const crypto = require('node:crypto');
+const { BIN, encodeDataRelay } = require('./binary');
 const { encodeTextFrame, encodeBinaryFrame } = require('./ws');
 
 const LOBBY_STATUS = { WAITING: 'waiting', IN_GAME: 'in_game', FULL: 'full', MAINTENANCE: 'maintenance' };
@@ -59,6 +60,11 @@ function rulesFor(lobbyClass) {
 /**
  * @param {object} opts { maxPlayers, maxTotalPlayers, maxLobbies }
  */
+function validName(value) {
+    return typeof value === 'string' && [...value].length <= 48 &&
+        !/[\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069\ud800-\udfff]/u.test(value);
+}
+
 function newLobbyManager(opts) {
     const lobbies = new Map(); // key -> lobby
     // Index uid -> id du lobby : findInfo / setEntitlements en O(1) au lieu de
@@ -73,6 +79,14 @@ function newLobbyManager(opts) {
         let players = 0;
         for (const lobby of lobbies.values()) players += lobby.players.size;
         return { lobbies: lobbies.size, players };
+    }
+
+    // Control traffic reaches every member, regardless of host relay routing.
+    function announce(node_id, status, seconds_remaining) {
+        const raw = JSON.stringify({ v: 1, op: 'node_status', payload: {
+            node_id, status, seconds_remaining,
+        } });
+        for (const room of lobbies.values()) broadcastRaw(room.id, null, raw);
     }
 
     function totalPlayers() {
@@ -150,10 +164,167 @@ function newLobbyManager(opts) {
         lobbyOf.set(uid, lobby.id);
     }
 
+    // Only opt-in, player-created rooms have a manager. In P2P this role
+    // controls metadata only. The transport remains all-to-all.
+    function configure(id, uid, mode, name, chat = false, shareCode = false, voice = false) {
+        const room = lobbies.get(id);
+        room.mode = mode;
+        room.owner = uid;
+        room.name = name;
+        room.chat = chat;
+        room.voice = voice;
+        room.voiceBans = new Map();
+        room.shareCode = shareCode;
+        room.banned = new Map();
+        room.muted = new Map();
+    }
+
+    function stateFor(room, uid) {
+        return JSON.stringify({ v: 1, op: 'lobby_state', payload: {
+            lobby_id: room.id, mode: room.mode, name: room.name, public: !room.private,
+            owner_uid: room.owner, host_uid: room.mode === 'host' ? room.owner : null,
+            voice_v1: room.voice, voice_banned: room.voiceBans.has(uid),
+            moderation_v1: true, chat_v1: room.chat, chat_banned: room.muted.has(uid),
+            ...((uid === room.owner || room.shareCode) && room.private ? { code: room.code } : {}),
+        } });
+    }
+
+    function notify(id, only) {
+        const room = lobbies.get(id);
+        if (!room?.mode) return;
+        for (const [uid, player] of room.players) {
+            if (only === undefined || only === uid) player.tx(stateFor(room, uid));
+        }
+    }
+
+    // Send only to the current owner. Names remain available after departure.
+    function sendBans(room) {
+        const entries = map => [...map].map(([player_uid, username]) => ({ player_uid, username }));
+        room.players.get(room.owner)?.tx(JSON.stringify({ v: 1, op: 'ban_list', payload: {
+            lobby_id: room.id, players: entries(room.banned), chat: entries(room.muted), voice: entries(room.voiceBans),
+        } }));
+    }
+
+    function chat(uid, tx, req) {
+        const room = lobbies.get(req?.lobby_id);
+        const sender = room?.players.get(uid);
+        if (!room?.chat || !sender || sender.tx !== tx) return 'chat_unavailable';
+        if (room.muted.has(uid)) return 'chat_banned';
+        const text = req.text;
+        if (typeof text !== 'string' || text.length > 240 || [...text].length > 120 ||
+            !text.trim() || /[\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069\ud800-\udfff]/u.test(text)) return 'bad_chat';
+        const now = performance.now();
+        if (sender.lastChat !== undefined && now - sender.lastChat < 500) return 'chat_rate';
+        sender.lastChat = now;
+        broadcastTo(room.id, uid, { v: 1, op: 'chat_message', payload: {
+            lobby_id: room.id, from: uid, username: sender.username, text: text.trim(),
+        } });
+        return null;
+    }
+
+    function dedicatedVoice(id) { return lobbies.get(id)?.voice === true; }
+
+    // One 60 ms mono Opus frame. No batching, no echo, no client-provided UID.
+    function voice(id, uid, tx, opus) {
+        const room = lobbies.get(id);
+        const sender = room?.players.get(uid);
+        if (!room?.voice || !sender || sender.tx !== tx || !tx.caps?.voice ||
+            room.voiceBans.has(uid) || !opus.length || opus.length > 400 ||
+            Buffer.byteLength(uid) > 128) return;
+        // Allow four packets after a scheduling stall, then 20 per second.
+        const now = performance.now();
+        const next = Math.max(sender.voiceNext ?? now, now);
+        if (next - now > 150) return;
+        sender.voiceNext = next + 50;
+        const frame = encodeDataRelay(uid, opus, BIN.VOICE_FROM);
+        for (const [peer, player] of room.players) {
+            if (peer !== uid && player.tx?.caps?.voice) player.tx.sendBinary?.(frame);
+        }
+    }
+
+    function dedicatedChat(id) { return lobbies.get(id)?.chat === true; }
+
+    function manage(uid, tx, op, req) {
+        const room = lobbies.get(req?.lobby_id);
+        if (!room?.mode || room.owner !== uid || room.players.get(uid)?.tx !== tx) return 'not_owner';
+        if (op === 'update_lobby') {
+            if ((req.name === undefined && req.public === undefined) ||
+                (req.name !== undefined && !validName(req.name)) ||
+                (req.public !== undefined && typeof req.public !== 'boolean')) return 'bad_update';
+            if (req.name !== undefined) room.name = req.name.trim();
+            if (req.public === true) {
+                room.private = false;
+                room.code = null;
+            } else if (req.public === false && !room.private) {
+                let code;
+                do { code = generateLobbyCode(); } while (findByCode(code));
+                room.code = code;
+                room.private = true;
+            }
+            notify(room.id);
+            return null;
+        }
+        if (room.mode !== 'host') return 'not_host';
+        if (op === 'list_bans') { sendBans(room); return null; }
+        const target = req.player_uid;
+        if (op === 'unban_voice') {
+            if (!room.voiceBans.delete(target)) return 'bad_target';
+            notify(room.id, target);
+            sendBans(room);
+            return null;
+        }
+        if (op === 'unban_player' || op === 'unban_chat') {
+            if (!(op === 'unban_player' ? room.banned : room.muted).delete(target)) return 'bad_target';
+            if (op === 'unban_chat') notify(room.id, target);
+            sendBans(room);
+            return null;
+        }
+        if (target === uid || !room.players.has(target)) return 'bad_target';
+        if (op === 'ban_voice') {
+            if (!room.voice) return 'voice_unavailable';
+            if (room.voiceBans.size >= 4096) return 'ban_limit';
+            room.voiceBans.set(target, room.players.get(target).username);
+            notify(room.id, target);
+            sendBans(room);
+            return null;
+        }
+        if (op === 'ban_chat') {
+            if (!room.chat) return 'chat_unavailable';
+            if (room.muted.size >= 4096) return 'ban_limit';
+            room.muted.set(target, room.players.get(target).username);
+            notify(room.id, target);
+            sendBans(room);
+            return null;
+        }
+        if (op !== 'kick_player' && op !== 'ban_player') return 'bad_update';
+        if (op === 'ban_player') {
+            if (room.banned.size >= 4096) return 'ban_limit';
+            room.banned.set(target, room.players.get(target).username);
+            sendBans(room);
+        }
+        const player = kick(room.id, target);
+        player.tx(JSON.stringify({ v: 1, op: 'kicked', payload: {
+            lobby_id: room.id, reason: op === 'ban_player' ? 'banned' : 'kicked',
+        } }));
+        broadcastTo(room.id, target, { v: 1, op: 'player_left', payload: {
+            lobby_id: room.id, player_uid: target,
+        } });
+        return null;
+    }
+
+    function routes(id, from, to) {
+        const room = lobbies.get(id);
+        return room?.mode !== 'host' || from === room.owner || to === room.owner;
+    }
+
     function removePlayer(lobby, uid) {
         lobby.players.delete(uid);
         if (lobbyOf.get(uid) === lobby.id) lobbyOf.delete(uid);
         if (lobby.players.size === 0) lobbies.delete(lobby.id);
+        else if (lobby.owner === uid) {
+            lobby.owner = [...lobby.players.keys()].sort()[0];
+            notify(lobby.id);
+        }
     }
 
     function findByCode(code) {
@@ -269,16 +440,22 @@ function newLobbyManager(opts) {
     /** Rejoint le lobby dont le code est fourni (lobby privé). */
     function joinByCode(code, gameId, uid, username, tx, allowed = () => true) {
         const lobby = findByCode(code);
-        if (!lobby || !allowed(lobby.class)) return { error: 'not_found' };
+        if (!lobby || !allowed(lobby.class, lobby.mode)) return { error: 'not_found' };
         // Le code a été prouvé ci-dessus : accès autorisé même si privé.
         return joinCore(lobby.id, gameId, uid, username, tx, false);
     }
 
     /** Rejoint un lobby précis par son ID (issue du listing MAIN).
      *  Un lobby PRIVÉ n'est jamais joinable par son ID : seul son code l'est. */
+    function joinInvited(lobbyId, sender, gameId, uid, username, tx, allowed) {
+        const lobby = lobbies.get(lobbyId);
+        if (!lobby || !lobby.players.has(sender) || !allowed(lobby.class, lobby.mode)) return { error: 'not_found' };
+        return joinCore(lobbyId, gameId, uid, username, tx, false);
+    }
+
     function joinSpecific(lobbyId, gameId, uid, username, tx, allowed = () => true) {
         const lobby = lobbies.get(lobbyId);
-        if (!lobby || !allowed(lobby.class)) return { error: 'not_found' };
+        if (!lobby || !allowed(lobby.class, lobby.mode)) return { error: 'not_found' };
         return joinCore(lobbyId, gameId, uid, username, tx, true);
     }
 
@@ -290,6 +467,7 @@ function newLobbyManager(opts) {
         if (slot) return slot;
         const lobby = lobbies.get(lobbyId);
         if (!lobby || lobby.game_id !== gameId) return { error: 'not_found' };
+        if (lobby.banned?.has(uid)) return { error: 'lobby_banned' };
         if (publicOnly && lobby.private) return { error: 'not_found' };
         if (isFull(lobby)) return { error: 'full' };
         addPlayer(lobby, uid, username, tx);
@@ -376,6 +554,7 @@ function newLobbyManager(opts) {
                 status: s,
                 // `private` oui, mais JAMAIS le code : il ne quitte pas le node.
                 private: !!lobby.private,
+                ...(lobby.mode ? { mode: lobby.mode, name: lobby.name } : {}),
                 player_list: [...lobby.players.values()].map((p) => ({
                     player_uid: p.uid,
                     username: p.username,
@@ -451,13 +630,13 @@ function newLobbyManager(opts) {
 
     /** Diffuse un message DÉJÀ sérialisé : une seule sérialisation JSON et un
      *  seul encodage de frame WebSocket pour tous les destinataires. */
-    function broadcastRaw(lobbyId, excludeUid, json) {
+    function broadcastRaw(lobbyId, excludeUid, json, relay = false) {
         const lobby = lobbies.get(lobbyId);
         if (!lobby) return;
         let frame = null;
         let text = null;
         for (const [uid, player] of lobby.players) {
-            if (uid === excludeUid || !player.tx) continue;
+            if (uid === excludeUid || !player.tx || (relay && !routes(lobbyId, excludeUid, uid))) continue;
             if (typeof player.tx.sendFrame === 'function') {
                 // Transport intégré : frame WS encodée une seule fois.
                 if (frame === null) frame = encodeTextFrame(json);
@@ -479,7 +658,7 @@ function newLobbyManager(opts) {
         let frame = null;
         for (const [uid, player] of lobby.players) {
             const tx = player.tx;
-            if (uid === excludeUid || !tx || typeof tx.sendBinary !== 'function') continue;
+            if (uid === excludeUid || !routes(lobbyId, excludeUid, uid) || !tx || typeof tx.sendBinary !== 'function') continue;
             if (!(tx.caps && tx.caps.binary)) continue;
             if (typeof tx.sendFrame === 'function') {
                 if (frame === null) frame = encodeBinaryFrame(buf);
@@ -498,11 +677,13 @@ function newLobbyManager(opts) {
 
     return {
         join,
+        configure, manage, notify, routes, validName, chat, dedicatedChat, voice, dedicatedVoice,
         joinUnauth,
         createPrivate,
         createPublic,
         joinByCode,
         joinSpecific,
+        joinInvited,
         findByCode,
         leave,
         ownsConnection,
@@ -511,6 +692,7 @@ function newLobbyManager(opts) {
         snapshot,
         counts,
         totalPlayers,
+        announce,
         broadcastTo,
         broadcastRaw,
         broadcastBinary,

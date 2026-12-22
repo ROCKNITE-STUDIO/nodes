@@ -6,6 +6,7 @@
 const { loadConfig } = require('./config');
 const { newMetrics } = require('./metrics');
 const { newMainApi, controlLoop } = require('./main_client');
+const { installShutdown } = require('./shutdown');
 const { serveClients } = require('./server');
 const { startCloudflared } = require('./tunnel');
 
@@ -22,6 +23,7 @@ const mainApi = newMainApi({ config, metrics });
 
 // Tunnel Cloudflare optionnel : le node n'ouvre alors aucun port entrant, le
 // trafic public arrive par la connexion sortante de cloudflared.
+let tunnel;
 if (config.use_cloudflared) {
     const host = (config.listen.split(':')[0] || '').trim();
     console.log(
@@ -32,7 +34,7 @@ if (config.use_cloudflared) {
             "[node] astuce : avec un tunnel, NODE_LISTEN=127.0.0.1:5001 ferme l'accès direct au port"
         );
     }
-    startCloudflared(config).catch((err) => {
+    startCloudflared(config, { handleSignals: false }).then(handle => { tunnel = handle; }).catch((err) => {
         console.error(`[cloudflared] ${err.message}`);
         process.exit(1);
     });
@@ -45,6 +47,7 @@ serveClients({
     metrics,
     mainApi,
     onListen(state) {
+        installShutdown(state.lobbies, config.node_id, () => tunnel?.stop());
         controlLoop({
             config,
             metrics,

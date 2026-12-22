@@ -23,6 +23,8 @@ const BIN = {
     DATA_RELAY: 0x02,
     COALESCED: 0x03,
     DATA_RELAY_BATCH: 0x04,
+    VOICE: 0x05,
+    VOICE_FROM: 0x06,
 };
 
 function uidBuf(uid) {
@@ -32,10 +34,10 @@ function uidBuf(uid) {
 }
 
 /** Trame `DATA_RELAY` (partagée telle quelle entre tous les destinataires). */
-function encodeDataRelay(uid, data) {
+function encodeDataRelay(uid, data, kind = BIN.DATA_RELAY) {
     const u = uidBuf(uid);
     const out = Buffer.allocUnsafe(2 + u.length + data.length);
-    out[0] = BIN.DATA_RELAY;
+    out[0] = kind;
     out[1] = u.length;
     u.copy(out, 2);
     data.copy(out, 2 + u.length);

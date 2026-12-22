@@ -79,7 +79,7 @@ async function prepareBinary(config, log = console) {
 ///   joignable, mieux vaut que le superviseur redémarre l'ensemble.
 /// * cloudflared qui meurt → même chose, plutôt que d'annoncer à MAIN une URL
 ///   morte.
-async function startCloudflared(config, { log = console } = {}) {
+async function startCloudflared(config, { log = console, handleSignals = true } = {}) {
     const { bin, source } = await prepareBinary(config, log);
     log.log(`[cloudflared] binaire ${bin} (${source})`);
 
@@ -136,8 +136,10 @@ async function startCloudflared(config, { log = console } = {}) {
             /* déjà mort */
         }
     };
-    process.once('SIGINT', stop);
-    process.once('SIGTERM', stop);
+    if (handleSignals) {
+        process.once('SIGINT', stop);
+        process.once('SIGTERM', stop);
+    }
 
     return {
         child,

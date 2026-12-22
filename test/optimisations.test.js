@@ -32,7 +32,7 @@ async function startNode(extra = {}) {
     return { wss, port: wss.server.address().port };
 }
 
-async function client(port, hello = {}) {
+async function client(port, hello = {}, autoJoin = true) {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
     const text = [];
     const bin = [];
@@ -50,6 +50,7 @@ async function client(port, hello = {}) {
     };
     c.json('hello', { game_id: 'generic', ...hello });
     c.ack = await c.wait(() => text.find((m) => m.op === 'hello_ack'));
+    if (!autoJoin) return c;
     c.json('join', { game_id: 'generic', username: hello.nick || 'player' });
     c.info = await c.wait(() => text.find((m) => m.op === 'lobby_info'));
     c.lobby = c.info.payload.lobby_id;
@@ -203,7 +204,7 @@ test('batch pending from an old membership cannot survive kick or rejoin', () =>
         ['sender', { tx: () => {} }],
         ['receiver', { tx: (msg) => sent.push(JSON.parse(msg)) }],
     ]);
-    const batcher = newBatcher({ lobbies: { membersOf: () => peers }, hz: 30 });
+    const batcher = newBatcher({ lobbies: { membersOf: () => peers, routes: () => true }, hz: 30 });
     batcher.pushJson('l', 'sender', '{"x":1}');
     peers.delete('sender');
     peers.set('sender', { tx: () => {} });
@@ -213,4 +214,30 @@ test('batch pending from an old membership cannot survive kick or rejoin', () =>
     batcher.flush();
     assert.equal(sent.length, 1);
     assert.deepEqual(sent[0].payload.data, { x: 2 });
+});
+
+for (const tr of TRANSPORTS) test('host control over ' + tr, { skip }, async () => {
+    TRANSPORT = tr;
+    const node = await startNode();
+    const host = await client(node.port, { lobby_controls: true }, false);
+    const peer = await client(node.port, { lobby_controls: true }, false);
+    const old = await client(node.port, {}, false);
+    const next = (c, op) => c.wait(() => c.text.find(m => m.op === op)?.payload);
+    try {
+        assert.equal(host.ack.payload.lobby_controls, true);
+        assert.equal(old.ack.payload.lobby_controls, undefined);
+        host.json('create_lobby',{game_id:'generic', public:true, mode:'host', name:'Duos'});
+        const state = await next(host,'lobby_state');
+        assert.equal(state.mode,'host');
+        const join = {game_id:'generic',room_id:state.lobby_id};
+        old.json('join',join);
+        assert.equal((await next(old,'error')).code,'lobby_not_found');
+        peer.json('join',join);
+        const info = await next(peer,'lobby_info');
+        assert.equal((await next(peer,'lobby_state')).host_uid,state.owner_uid);
+        host.json('ban_player',{lobby_id:state.lobby_id,player_uid:info.player_uid});
+        assert.equal((await next(peer,'kicked')).reason,'banned');
+        peer.json('join',join);
+        assert.equal((await next(peer,'error')).code,'lobby_banned');
+    } finally { stop(node,host,peer,old); }
 });
