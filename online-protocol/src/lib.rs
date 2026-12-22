@@ -517,6 +517,10 @@ pub struct ControlHeartbeat {
 /// État agrégé d'un lobby hébergé par un node, dans un rapport NODE → MAIN.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ControlLobbyState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub lobby_id: String,
     pub game_id: String,
     pub class: LobbyClass,
@@ -798,6 +802,7 @@ mod tests {
             node_id: "n1".into(),
             current_players: 2,
             lobbies: vec![ControlLobbyState {
+                mode: None, name: None,
                 lobby_id: "mineracer::official".into(),
                 game_id: "mineracer".into(),
                 class: LobbyClass::Official,
@@ -931,4 +936,10 @@ mod tests {
         assert!(create.public);
         assert_eq!(create.entitlements.unwrap()["player_uid"], "u1");
     }
+}
+
+/// A label is plain text. Reject controls, line separators and bidi overrides.
+pub fn valid_lobby_name(name: &str) -> bool {
+    name.chars().count() <= 48 && !name.chars().any(|c| c.is_control() ||
+        matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
 }

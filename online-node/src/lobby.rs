@@ -60,9 +60,73 @@ pub struct Lobby {
     /// privé ou public créé via `create_lobby`). Une limite admin baissée la
     /// réduit, mais ne la remplace pas.
     pub client_created: bool,
+    controls: Option<Controls>,
+}
+
+struct Controls {
+    host: bool,
+    owner: String,
+    name: String,
+    banned: HashMap<String, String>,
+    muted: HashMap<String, String>,
+    voice: bool,
+    voice_bans: HashMap<String, String>,
+    voice_next: HashMap<String, std::time::Instant>,
+    chat: bool,
+    share_code: bool,
+    last_chat: HashMap<String, std::time::Instant>,
+}
+
+impl Controls {
+    fn send_bans(&self, id: &str, tx: &ClientSink) {
+        let entries = |list: &HashMap<String, String>| list.iter().map(|(uid, name)|
+            serde_json::json!({"player_uid":uid,"username":name})).collect::<Vec<_>>();
+        let msg = online_protocol::Envelope::with_payload("ban_list", &serde_json::json!({
+            "lobby_id": id, "players": entries(&self.banned), "chat": entries(&self.muted), "voice": entries(&self.voice_bans),
+        }));
+        let _ = tx.send(ClientOut::Text(msg.to_string()));
+    }
 }
 
 impl Lobby {
+    fn routes(&self, from: &str, to: &str) -> bool {
+        self.controls.as_ref().is_none_or(|c| !c.host || c.owner == from || c.owner == to)
+    }
+
+    fn notify(&self, only: Option<&str>) {
+        let Some(c) = &self.controls else { return };
+        for (uid, player) in &self.players {
+            if only.is_some_and(|target| target != uid) { continue; }
+            let mut payload = serde_json::json!({
+                "lobby_id": self.id, "mode": if c.host { "host" } else { "p2p" },
+                "name": c.name, "public": !self.private, "owner_uid": c.owner,
+                "host_uid": c.host.then_some(&c.owner),
+                "voice_v1": c.voice, "voice_banned": c.voice_bans.contains_key(uid),
+                "moderation_v1": true, "chat_v1": c.chat, "chat_banned": c.muted.contains_key(uid)
+            });
+            if self.private && (*uid == c.owner || c.share_code) {
+                payload["code"] = serde_json::json!(self.code);
+            }
+            let msg = online_protocol::Envelope::with_payload("lobby_state", &payload);
+            let _ = player.tx.send(ClientOut::Text(msg.to_string()));
+        }
+    }
+
+    fn remove_player(&mut self, uid: &str) -> Option<Player> {
+        let player = self.players.remove(uid)?;
+        if let Some(c) = &mut self.controls {
+            c.last_chat.remove(uid);
+            c.voice_next.remove(uid);
+            if c.owner == uid {
+                if let Some(next) = self.players.keys().min() {
+                    c.owner = next.clone();
+                    self.notify(None);
+                }
+            }
+        }
+        Some(player)
+    }
+
     fn effective_status(&mut self) -> LobbyStatus {
         if self.max_players > 0 && self.players.len() >= self.max_players {
             self.status = LobbyStatus::Full;
@@ -175,6 +239,17 @@ impl LobbyManager {
 
     pub fn lobby_count(&self) -> usize { self.lobbies.len() }
 
+    pub fn announce(&self, node_id: &str, status: &str, seconds_remaining: u64) {
+        let message = online_protocol::Envelope::with_payload("node_status", &serde_json::json!({
+            "node_id": node_id, "status": status, "seconds_remaining": seconds_remaining,
+        })).to_string();
+        for room in self.lobbies.values() {
+            for player in room.players.values() {
+                let _ = player.tx.send(ClientOut::Text(message.clone()));
+            }
+        }
+    }
+
     pub fn total_players(&self) -> u32 {
         self.lobbies.values().map(|l| l.players.len() as u32).sum()
     }
@@ -210,6 +285,7 @@ impl LobbyManager {
                     code: None,
                     private: false,
                     client_created: false,
+                    controls: None,
                 },
             );
         }
@@ -310,6 +386,8 @@ impl LobbyManager {
                     max_players: l.max_players as u32,
                     status: s,
                     private: l.private,
+                    mode: l.controls.as_ref().map(|c| if c.host { "host".into() } else { "p2p".into() }),
+                    name: l.controls.as_ref().map(|c| c.name.clone()),
                     player_list: l
                         .players
                         .values()
@@ -467,6 +545,7 @@ impl LobbyManager {
             code: Some(code.clone()),
             private: true,
             client_created: true,
+            controls: None,
         };
         self.lobbies.insert(id.clone(), lobby);
 
@@ -528,6 +607,7 @@ impl LobbyManager {
             code: None,
             private: false,
             client_created: true,
+            controls: None,
         };
         self.lobbies.insert(id.clone(), lobby);
 
@@ -558,6 +638,15 @@ impl LobbyManager {
             .ok_or(JoinError::NotFound)?;
         // Accès autorisé : le code a été prouvé ci-dessus.
         self.join_core(&id, game_id, uid, username, tx, false)
+    }
+
+    // Cible et invitant obtenus exclusivement auprès de MAIN.
+    pub fn join_invited(&mut self, lobby: &str, sender: &str, game: &str, uid: &str, name: &str, tx: ClientSink)
+        -> Result<JoinOutcome, JoinError> {
+        if !self.lobbies.get(lobby).is_some_and(|l| l.players.contains_key(sender)) {
+            return Err(JoinError::NotFound);
+        }
+        self.join_core(lobby, game, uid, name, tx, false)
     }
 
     /// Rejoint un lobby précis par son ID (issue du listing MAIN).
@@ -600,6 +689,9 @@ impl LobbyManager {
         if public_only && existing.private {
             return Err(JoinError::NotFound);
         }
+        if existing.controls.as_ref().is_some_and(|c| c.banned.contains_key(uid)) {
+            return Err(JoinError::Banned);
+        }
         if existing.is_full() {
             return Err(JoinError::Full);
         }
@@ -639,8 +731,153 @@ impl LobbyManager {
         self.lobbies.values().any(|l| l.players.get(uid).is_some_and(|p| p.tx.same_channel(tx)))
     }
 
-    pub fn target_class(&self, target: &str, by_code: bool) -> Option<LobbyClass> {
-        (if by_code { self.find_by_code(target) } else { self.lobbies.get(target) }).map(|l| l.class)
+    pub fn target_class(&self, target: &str, by_code: bool, capable: bool) -> Option<LobbyClass> {
+        (if by_code { self.find_by_code(target) } else { self.lobbies.get(target) })
+            .filter(|l| capable || l.controls.is_none()).map(|l| l.class)
+    }
+
+    pub fn configure(&mut self, id: &str, uid: &str, host: bool, name: String, chat: bool, share_code: bool, voice: bool) {
+        if let Some(lobby) = self.lobbies.get_mut(id) {
+            lobby.controls = Some(Controls { host, name, owner: uid.into(), banned: HashMap::new(), muted: HashMap::new(), last_chat: HashMap::new(), chat, share_code,
+                voice, voice_bans: HashMap::new(), voice_next: HashMap::new() });
+        }
+    }
+
+    pub fn notify_member(&self, id: &str, uid: &str) {
+        if let Some(lobby) = self.lobbies.get(id) { lobby.notify(Some(uid)); }
+    }
+
+    pub fn dedicated_voice(&self, id: &str) -> bool {
+        self.lobbies.get(id).and_then(|l| l.controls.as_ref()).is_some_and(|c| c.voice)
+    }
+
+    pub fn voice(&mut self, id: &str, uid: &str, tx: &ClientSink, opus: &[u8]) {
+        use std::time::{Duration, Instant};
+        if opus.is_empty() || opus.len() > 400 || uid.is_empty() || uid.len() > 128 { return; }
+        let Some(room) = self.lobbies.get_mut(id) else { return };
+        let Some(c) = room.controls.as_mut().filter(|c| c.voice) else { return };
+        if c.voice_bans.contains_key(uid) || !room.players.get(uid)
+            .is_some_and(|p| p.tx.same_channel(tx) && p.caps.voice) { return; }
+        // 20 packets per second with a burst allowance of four frames.
+        let now = Instant::now();
+        let next = c.voice_next.entry(uid.into()).or_insert(now);
+        if next.saturating_duration_since(now) > Duration::from_millis(150) { return; }
+        *next = (*next).max(now) + Duration::from_millis(50);
+        let Some(frame) = relay::binary_from(relay::VOICE_FROM, uid, opus) else { return };
+        for (peer, player) in &room.players {
+            if peer != uid && player.caps.voice {
+                let _ = player.tx.send(ClientOut::Binary(frame.clone()));
+            }
+        }
+    }
+
+    pub fn dedicated_chat(&self, id: &str) -> bool {
+        self.lobbies.get(id).and_then(|l| l.controls.as_ref()).is_some_and(|c| c.chat)
+    }
+
+    pub fn chat(&mut self, uid: &str, tx: &ClientSink, req: &serde_json::Value)
+        -> Result<(), &'static str> {
+        let id = req["lobby_id"].as_str().ok_or("chat_unavailable")?;
+        let room = self.lobbies.get_mut(id).ok_or("chat_unavailable")?;
+        let sender = room.players.get(uid).filter(|p| p.tx.same_channel(tx)).ok_or("chat_unavailable")?;
+        let c = room.controls.as_mut().filter(|c| c.chat).ok_or("chat_unavailable")?;
+        if c.muted.contains_key(uid) { return Err("chat_banned"); }
+        let text = req["text"].as_str().ok_or("bad_chat")?;
+        if text.trim().is_empty() || text.chars().count() > 120 || text.chars().any(|c| c.is_control() ||
+            matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')) { return Err("bad_chat"); }
+        if c.last_chat.get(uid).is_some_and(|at| at.elapsed().as_millis() < 500) {
+            return Err("chat_rate");
+        }
+        c.last_chat.insert(uid.to_owned(), std::time::Instant::now());
+        let msg = online_protocol::Envelope::with_payload("chat_message", &serde_json::json!({
+            "lobby_id": id, "from": uid, "username":sender.username, "text":text.trim(),
+        }));
+        self.broadcast_to(id, uid, &msg.to_string());
+        Ok(())
+    }
+
+    pub fn manage(&mut self, uid: &str, tx: &ClientSink, op: &str, req: &serde_json::Value)
+        -> Result<(), &'static str> {
+        let id = req["lobby_id"].as_str().ok_or("not_owner")?;
+        let room = self.lobbies.get(id).ok_or("not_owner")?;
+        let c = room.controls.as_ref().ok_or("not_owner")?;
+        if c.owner != uid || !room.players.get(uid).is_some_and(|p| p.tx.same_channel(tx)) {
+            return Err("not_owner");
+        }
+        if op == "update_lobby" {
+            let name = req.get("name");
+            let public = req.get("public");
+            if (name.is_none() && public.is_none()) ||
+                name.is_some_and(|v| !v.as_str().is_some_and(online_protocol::valid_lobby_name)) ||
+                public.is_some_and(|v| !v.is_boolean()) { return Err("bad_update"); }
+            let private = !public.and_then(|v| v.as_bool()).unwrap_or(!room.private);
+            let mut code = room.code.clone().filter(|_| private);
+            while private && code.is_none() {
+                let candidate = online_protocol::generate_lobby_code();
+                if self.find_by_code(&candidate).is_none() { code = Some(candidate); }
+            }
+            let room = self.lobbies.get_mut(id).unwrap();
+            room.private = private;
+            room.code = code;
+            if let Some(label) = name.and_then(|v| v.as_str()) {
+                room.controls.as_mut().unwrap().name = label.trim().into();
+            }
+            room.notify(None);
+            return Ok(());
+        }
+        if !c.host { return Err("not_host"); }
+        if op == "list_bans" {
+            c.send_bans(id,tx);
+            return Ok(());
+        }
+        let target = req["player_uid"].as_str().ok_or("bad_target")?;
+        let room = self.lobbies.get_mut(id).unwrap();
+        let c = room.controls.as_mut().unwrap();
+        if matches!(op, "unban_player" | "unban_chat" | "unban_voice") {
+            let list = match op {
+                "unban_player" => &mut c.banned,
+                "unban_voice" => &mut c.voice_bans,
+                _ => &mut c.muted,
+            };
+            list.remove(target).ok_or("bad_target")?;
+            c.send_bans(id,tx);
+            if op != "unban_player" { room.notify(Some(target)); }
+            return Ok(());
+        }
+        if target == uid { return Err("bad_target"); }
+        let player = room.players.get(target).ok_or("bad_target")?;
+        if op == "ban_voice" {
+            if !c.voice { return Err("voice_unavailable"); }
+            if c.voice_bans.len() >= 4096 { return Err("ban_limit"); }
+            c.voice_bans.insert(target.into(), player.username.clone());
+            c.send_bans(id, tx);
+            room.notify(Some(target));
+            return Ok(());
+        }
+        if op == "ban_chat" {
+            if !c.chat { return Err("chat_unavailable"); }
+            if c.muted.len() >= 4096 { return Err("ban_limit"); }
+            c.muted.insert(target.into(), player.username.clone());
+            c.send_bans(id,tx);
+            room.notify(Some(target));
+            return Ok(());
+        }
+        if !matches!(op, "kick_player" | "ban_player") { return Err("bad_update"); }
+        if op == "ban_player" {
+            if c.banned.len() >= 4096 { return Err("ban_limit"); }
+            c.banned.insert(target.into(), player.username.clone());
+            c.send_bans(id,tx);
+        }
+        let removed = self.kick(id, target).ok_or("bad_target")?;
+        let kicked = online_protocol::Envelope::with_payload("kicked", &online_protocol::Kicked {
+            lobby_id: id.into(), reason: if op == "ban_player" { "banned" } else { "kicked" }.into(),
+        });
+        let _ = removed.tx.send(ClientOut::Text(kicked.to_string()));
+        let left = online_protocol::Envelope::with_payload("player_left", &online_protocol::PlayerLeft {
+            lobby_id: id.into(), player_uid: target.into(),
+        });
+        self.broadcast_to(id, target, &left.to_string());
+        Ok(())
     }
 
     pub fn leave(&mut self, uid: &str) -> Option<(String, LobbyClass, String)> {
@@ -655,7 +892,7 @@ impl LobbyManager {
 
         if let Some((lid, _, _)) = &result {
             if let Some(lobby) = self.lobbies.get_mut(lid) {
-                lobby.players.remove(uid);
+                lobby.remove_player(uid);
             }
         }
         self.prune_empty();
@@ -670,7 +907,7 @@ impl LobbyManager {
         let removed = self
             .lobbies
             .get_mut(lobby_id)
-            .and_then(|lobby| lobby.players.remove(uid));
+            .and_then(|lobby| lobby.remove_player(uid));
         if removed.is_some() {
             self.prune_empty();
         }
@@ -766,7 +1003,7 @@ impl LobbyManager {
             }
         };
         for (peer_uid, peer) in &lobby.players {
-            if peer_uid != uid && (!binary || peer.caps.binary) {
+            if peer_uid != uid && lobby.routes(uid, peer_uid) && (!binary || peer.caps.binary) {
                 let _ = peer.tx.send(out.clone());
             }
         }
@@ -789,7 +1026,7 @@ impl LobbyManager {
             }
             if json.is_empty() && binary.is_empty() { continue; }
             for (uid, peer) in &lobby.players {
-                let json_items = json.iter().filter(|item| item.uid != *uid);
+                let json_items = json.iter().filter(|item| item.uid != *uid && lobby.routes(&item.uid, uid));
                 if peer.caps.batch {
                     for frame in relay::json_batches(&lobby_id, json_items) {
                         let _ = peer.tx.send(ClientOut::Text(frame));
@@ -800,7 +1037,7 @@ impl LobbyManager {
                     }
                 }
                 if peer.caps.binary {
-                    let binary_items = binary.iter().filter(|item| item.uid != *uid);
+                    let binary_items = binary.iter().filter(|item| item.uid != *uid && lobby.routes(&item.uid, uid));
                     if peer.caps.batch {
                         for frame in relay::binary_batches(binary_items) {
                             let _ = peer.tx.send(ClientOut::Binary(frame));
@@ -838,6 +1075,7 @@ pub struct JoinOutcome {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum JoinError {
+    Banned,
     AlreadyJoined,
     Full,
     /// Lobby introuvable (code ou ID inconnu, ou autre jeu).
@@ -851,6 +1089,7 @@ pub enum JoinError {
 impl std::fmt::Display for JoinError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Banned => write!(f, "exclu de ce lobby"),
             Self::AlreadyJoined => write!(f, "déjà dans un lobby"),
             Self::Full => write!(f, "lobby plein"),
             Self::NotFound => write!(f, "lobby introuvable"),
@@ -1264,9 +1503,59 @@ mod relay_tests {
     }
 
     #[test]
+    fn managed_lobbies_preserve_membership_and_filter_all_join_paths() {
+        use LobbyClass::*;
+        for class in [Official, Modded, Community, Crack, Cheater, Maintenance] {
+            let mut m = LobbyManager::new(8);
+            let (h, mut hr) = unbounded_channel();
+            let (a, mut ar) = unbounded_channel();
+            let (b, mut br) = unbounded_channel();
+            let id = m.create_public("g", class, "h", "H", h.clone(), None).unwrap().outcome.0;
+            m.configure(&id, "h", true, "Coop".into(), false, false, false);
+            assert_eq!(m.target_class(&id, false, false), None);
+            m.join_specific(&id, "g", "a", "A", a.clone()).unwrap();
+            m.join_specific(&id, "g", "b", "B", b.clone()).unwrap();
+            for (uid, tx) in [("a",&a),("b",&b),("h",&h)] {
+                m.set_caps(uid, tx, Caps { voice: false, binary: true, batch: true });
+            }
+            for batch in [false, true] {
+                assert!(m.relay(&id, "a", &a, RelayData::Json("1".into()), batch));
+                m.flush_relays();
+                assert!(hr.try_recv().is_ok() && br.try_recv().is_err());
+                assert!(m.relay(&id, "a", &a, RelayData::Binary(Bytes::from_static(b"x")), batch));
+                m.flush_relays();
+                assert!(hr.try_recv().is_ok() && br.try_recv().is_err());
+            }
+            let update = json!({"lobby_id":id,"public":false,"name":"Duos"});
+            assert!(m.manage("a",&a,"update_lobby",&update).is_err());
+            assert!(m.manage("h",&a,"update_lobby",&update).is_err());
+            m.manage("h",&h,"update_lobby",&update).unwrap();
+            let state = text(&mut hr);
+            let code = state["payload"]["code"].as_str().unwrap();
+            assert!(text(&mut ar)["payload"].get("code").is_none());
+            assert_eq!(text(&mut br)["payload"]["name"], "Duos");
+            assert_eq!(m.total_players(), 3);
+            assert!(m.join_specific(&id,"g","x","X",a.clone()).is_err());
+            let victim = json!({"lobby_id":id,"player_uid":"a"});
+            m.manage("h",&h,"kick_player",&victim).unwrap();
+            m.join_by_code(code,"g","a","A",a.clone()).unwrap();
+            m.manage("h",&h,"ban_player",&victim).unwrap();
+            assert!(matches!(m.join_by_code(code,"g","a","A",a.clone()),Err(JoinError::Banned)));
+            assert!(matches!(m.join_invited(&id,"h","g","a","A",a.clone()),Err(JoinError::Banned)));
+            m.manage("h",&h,"update_lobby",&json!({"lobby_id":id,"public":true})).unwrap();
+            assert!(m.find_by_code(code).is_none());
+            assert!(matches!(m.join_specific(&id,"g","a","A",a.clone()),Err(JoinError::Banned)));
+            m.leave("h");
+            assert!(m.manage("b",&b,"update_lobby",&update).is_ok());
+            m.leave("b");
+            assert_eq!(m.lobby_count(), 0);
+        }
+    }
+
+    #[test]
     fn mixed_clients_coalesce_latest_and_preserve_legacy_events() {
         let mut m = LobbyManager::new(64);
-        let caps = Caps { binary: true, batch: true };
+        let caps = Caps { voice: false, binary: true, batch: true };
         let (a, mut a_rx) = join(&mut m, "g", "a", caps);
         let (b, mut b_rx) = join(&mut m, "g", "b", caps);
         let (_, mut old) = join(&mut m, "g", "old", Caps::default());
@@ -1294,11 +1583,11 @@ mod relay_tests {
     #[test]
     fn binary_frames_only_reach_binary_peers_and_fallback_is_single() {
         let mut m = LobbyManager::new(64);
-        let batch = Caps { binary: true, batch: true };
+        let batch = Caps { voice: false, binary: true, batch: true };
         let (a, mut a_rx) = join(&mut m, "g", "a", batch);
         let (_, mut b) = join(&mut m, "g", "b", batch);
-        let (_, mut c) = join(&mut m, "g", "c", Caps { binary: true, batch: false });
-        let (_, mut old) = join(&mut m, "g", "old", Caps { binary: false, batch: true });
+        let (_, mut c) = join(&mut m, "g", "c", Caps { voice: false, binary: true, batch: false });
+        let (_, mut old) = join(&mut m, "g", "old", Caps { voice: false, binary: false, batch: true });
         let lobby = lobby_key("g", LobbyClass::Crack);
         assert!(m.relay(&lobby, "a", &a, RelayData::Binary(Bytes::from_static(&[0, 255])), false));
         assert_eq!(&binary(&mut b)[..], &[2, 1, 97, 0, 255]);
@@ -1315,7 +1604,7 @@ mod relay_tests {
     #[test]
     fn queued_state_is_removed_on_kick_leave_or_delete_and_old_socket_cannot_send() {
         let mut m = LobbyManager::new(64);
-        let caps = Caps { binary: true, batch: true };
+        let caps = Caps { voice: false, binary: true, batch: true };
         let (a, _) = join(&mut m, "g", "a", caps);
         let (_, mut b) = join(&mut m, "g", "b", caps);
         let lobby = lobby_key("g", LobbyClass::Crack);

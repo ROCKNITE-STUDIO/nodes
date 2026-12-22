@@ -58,6 +58,8 @@ struct ClientCtx {
     sock: WebSocket,
     tx: UnboundedSender<ClientOut>,
     hello: Option<ClientHello>,
+    controls: bool,
+    chat_v1: bool,
     caps: Caps,
     /// Identité authentifiée (si token ONLINE valide).
     identity: Option<Identity>,
@@ -121,6 +123,8 @@ async fn handle_client(socket: WebSocket, state: NodeState) {
         sock: socket,
         tx,
         hello: None,
+        controls: false,
+        chat_v1: false,
         caps: Caps::default(),
         identity: None,
         current_lobby: None,
@@ -278,6 +282,22 @@ async fn on_message(ctx: &mut ClientCtx, text: &str) -> Result<(), ()> {
         "auth" => op_auth(ctx, &env).await,
         "join" => op_join(ctx, &env).await,
         OP_CREATE_LOBBY => op_create_lobby(ctx, &env).await,
+        "chat" => {
+            let Some(payload) = env.payload.as_ref() else { return relay_error(ctx,"bad_chat","Message invalide").await; };
+            let result = ctx.state.lobbies.lock().await.chat(&ctx.uid, &ctx.tx, payload);
+            if let Err(code) = result { return relay_error(ctx,code,"Message de chat refusé").await; }
+            Ok(())
+        }
+        "ban_voice" | "unban_voice" | "list_bans" | "unban_player" | "ban_chat" | "unban_chat" |
+        "update_lobby" | "kick_player" | "ban_player" => {
+            let Some(payload) = env.payload.as_ref() else {
+                return relay_error(ctx, "bad_update", "Commande invalide").await;
+            };
+            let result = ctx.state.lobbies.lock().await.manage(&ctx.uid, &ctx.tx, &env.op, payload);
+            if let Err(code) = result { return relay_error(ctx, code, "Commande de lobby refusée").await; }
+            ctx.state.gauge.set(gauge_count(ctx.state.clone()).await).await;
+            Ok(())
+        }
         "leave" => op_leave(ctx, &env).await,
         "relay" => op_relay(ctx, &env).await,
         "presence" => op_presence(ctx, &env).await,
@@ -332,8 +352,15 @@ async fn op_hello(ctx: &mut ClientCtx, env: &Envelope) -> Result<(), ()> {
     ctx.caps = env.payload.as_ref().map(Caps::from_hello).unwrap_or_default();
     // UID temporaire en attendant une éventuelle authentification.
     if ctx.uid.is_empty() {
-        ctx.uid = uid_for(true);
-        ctx.username = format!("joueur-{}", &ctx.uid[5..]);
+        let key = env.payload.as_ref().and_then(|p| p["guest_key"].as_str());
+        ctx.uid = match key.filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))) {
+            Some(key) => {
+                use sha2::{Digest, Sha256};
+                format!("anon_{}", &format!("{:x}", Sha256::digest(key.as_bytes()))[..32])
+            }
+            None => uid_for(true),
+        };
+        ctx.username = format!("joueur-{}", &ctx.uid[5..ctx.uid.len().min(21)]);
     }
 
     let mut ack = Envelope::with_payload(
@@ -345,6 +372,16 @@ async fn op_hello(ctx: &mut ClientCtx, env: &Envelope) -> Result<(), ()> {
             version: ctx.state.config.version,
         },
     );
+    ctx.controls = env.payload.as_ref().is_some_and(|p| p["lobby_controls"] == true);
+    if ctx.controls {
+        ctx.chat_v1 = env.payload.as_ref().is_some_and(|p| p["chat_v1"] == true);
+        if let Some(payload) = ack.payload.as_mut() {
+            payload["lobby_controls"] = true.into();
+            payload["moderation_v1"] = true.into();
+            payload["chat_v1"] = ctx.chat_v1.into();
+            payload["voice_v1"] = ctx.caps.voice.into();
+        }
+    }
     if ctx.caps.negotiated() {
         if let Some(serde_json::Value::Object(payload)) = ack.payload.as_mut() {
             payload.insert("caps".into(), serde_json::json!({
@@ -598,6 +635,14 @@ async fn op_create_lobby(ctx: &mut ClientCtx, env: &Envelope) -> Result<(), ()> 
 
     let game_id = resolve_game_id(ctx, &req.game_id).await?;
     let class = effective_class(ctx, req.lobby_class);
+    let options = if ctx.controls {
+        let p = env.payload.as_ref().expect("parsed create_lobby");
+        if p.get("mode").is_some_and(|v| !matches!(v.as_str(), Some("p2p" | "host"))) ||
+            p.get("name").is_some_and(|v| !v.as_str().is_some_and(online_protocol::valid_lobby_name)) {
+            return relay_error(ctx, "bad_create_lobby", "Options de lobby invalides").await;
+        }
+        Some((p["mode"] == "host", p["name"].as_str().unwrap_or("").trim().to_owned()))
+    } else { None };
 
     let (uid, username) = effective_identity(ctx);
     let username = match (
@@ -623,6 +668,10 @@ async fn op_create_lobby(ctx: &mut ClientCtx, env: &Envelope) -> Result<(), ()> 
         } else {
             lobbies.create_private(&game_id, class, &uid, &username, ctx.tx.clone(), req.max_players)
         };
+        if let (Ok(created), Some((host, name))) = (&result, options) {
+            let share_code = env.payload.as_ref().is_some_and(|p| p["share_code"] == true);
+            lobbies.configure(&created.outcome.0, &uid, host, name, ctx.chat_v1, share_code, ctx.caps.voice);
+        }
         if result.is_ok() { lobbies.set_caps(&uid, &ctx.tx, ctx.caps); }
         result
     };
@@ -713,11 +762,13 @@ async fn op_create_lobby(ctx: &mut ClientCtx, env: &Envelope) -> Result<(), ()> 
             },
         },
     );
-    ctx.state
-        .lobbies
-        .lock()
-        .await
-        .broadcast_to(&lobby_id, &ctx.uid, &joined.to_string());
+    {
+        let lobbies = ctx.state.lobbies.lock().await;
+        if lobbies.owns_connection(&ctx.uid, &ctx.tx) {
+            lobbies.notify_member(&lobby_id, &ctx.uid);
+            lobbies.broadcast_to(&lobby_id, &ctx.uid, &joined.to_string());
+        }
+    }
 
     ctx.state
         .gauge
@@ -778,6 +829,11 @@ async fn op_join(ctx: &mut ClientCtx, env: &Envelope) -> Result<(), ()> {
 
     // Join par CODE (lobby privé) ou par ID de lobby listé : ces cibles font
     // foi, la classe du lobby est celle du lobby ciblé.
+    let invitation = join.code.as_deref().and_then(|c| c.strip_prefix("invite:"));
+    let redeemed = match (invitation, ctx.identity.as_ref().and_then(|i| i.delegated_session.as_deref())) {
+        (Some(id), Some(token)) => ctx.state.main_api.redeem_invite(token, &game_id, id).await,
+        _ => None,
+    };
     let specific: Option<String> = join
         .code
         .as_ref()
@@ -789,13 +845,18 @@ async fn op_join(ctx: &mut ClientCtx, env: &Envelope) -> Result<(), ()> {
     let outcome = {
         let mut lobbies = ctx.state.lobbies.lock().await;
         let result = match &specific {
+            _ if invitation.is_some() => match redeemed {
+                Some((room, sender)) if lobbies.target_class(&room, false, ctx.controls).is_some_and(|c| class_allowed(ctx, c)) =>
+                    lobbies.join_invited(&room, &sender, &game_id, &uid, &username, ctx.tx.clone()),
+                _ => Err(JoinError::NotFound),
+            },
             Some(target) => {
                 if let Some(code) = target.strip_prefix("code:") {
-                    if !lobbies.target_class(code, true).is_some_and(|c| class_allowed(ctx, c)) {
+                    if !lobbies.target_class(code, true, ctx.controls).is_some_and(|c| class_allowed(ctx, c)) {
                         Err(JoinError::NotFound)
                     } else { lobbies.join_by_code(code, &game_id, &uid, &username, ctx.tx.clone()) }
                 } else if let Some(room) = target.strip_prefix("id:") {
-                    if !lobbies.target_class(room, false).is_some_and(|c| class_allowed(ctx, c)) {
+                    if !lobbies.target_class(room, false, ctx.controls).is_some_and(|c| class_allowed(ctx, c)) {
                         Err(JoinError::NotFound)
                     } else { lobbies.join_specific(room, &game_id, &uid, &username, ctx.tx.clone()) }
                 } else {
@@ -827,6 +888,7 @@ async fn op_join(ctx: &mut ClientCtx, env: &Envelope) -> Result<(), ()> {
     };
 
     let outcome = match outcome {
+        Err(JoinError::Banned) => return relay_error(ctx, "lobby_banned", "Exclu de ce lobby").await,
         Ok(o) => o,
         Err(JoinError::AlreadyJoined) => {
             ctx.state
@@ -975,11 +1037,13 @@ async fn op_join(ctx: &mut ClientCtx, env: &Envelope) -> Result<(), ()> {
             },
         },
     );
-    ctx.state
-        .lobbies
-        .lock()
-        .await
-        .broadcast_to(&lobby_id, &ctx.uid, &joined.to_string());
+    {
+        let lobbies = ctx.state.lobbies.lock().await;
+        if lobbies.owns_connection(&ctx.uid, &ctx.tx) {
+            lobbies.notify_member(&lobby_id, &ctx.uid);
+            lobbies.broadcast_to(&lobby_id, &ctx.uid, &joined.to_string());
+        }
+    }
 
     ctx.state
         .gauge
@@ -1087,6 +1151,14 @@ async fn op_relay(ctx: &mut ClientCtx, env: &Envelope) -> Result<(), ()> {
         );
     }
 
+    if (relay.data["t"] == "opus16" || (relay.data["t"] == "multi_forward" &&
+        relay.data["packet"]["t"] == "opus16")) && ctx.state.lobbies.lock().await.dedicated_voice(&lobby_id) {
+        return Ok(());
+    }
+    if (relay.data["t"] == "chat" || (relay.data["t"] == "multi_forward" &&
+        relay.data["packet"]["t"] == "chat")) && ctx.state.lobbies.lock().await.dedicated_chat(&lobby_id) {
+        return relay_error(ctx,"use_chat","Utilisez la commande chat").await;
+    }
     let batch = ctx.caps.batch
         && env.payload.as_ref().and_then(|p| p.get("batch")).and_then(serde_json::Value::as_bool) == Some(true);
     let len = raw.len();
@@ -1102,6 +1174,14 @@ async fn relay_error(ctx: &mut ClientCtx, code: &str, message: &str) -> Result<(
 async fn on_binary(ctx: &mut ClientCtx, frame: axum::body::Bytes) -> Result<(), ()> {
     if ctx.identity.as_ref().is_some_and(|id| id.expires_at <= online_protocol::unix_now()) {
         return Err(());
+    }
+    if frame.first() == Some(&relay::VOICE) && ctx.caps.voice {
+        if let Some(id) = ctx.current_lobby.as_deref() {
+            if frame.len() - 1 <= ctx.state.config.max_relay_bytes {
+                ctx.state.lobbies.lock().await.voice(id, &ctx.uid, &ctx.tx, &frame[1..]);
+            }
+        }
+        return Ok(());
     }
     if !ctx.caps.binary {
         return relay_error(ctx, "binary_not_negotiated", "relay binaire non négocié (hello.binary)").await;
@@ -1228,6 +1308,88 @@ mod websocket_relay_tests {
                 }
             }
         }).await.expect("timed out receiving binary")
+    }
+
+    #[tokio::test]
+    async fn hosted_lobby_negotiation_and_moderation() {
+        let mut config = Config::load();
+        config.max_players = 64;
+        config.max_total_players = 64;
+        config.max_lobbies = 64;
+        config.max_relay_bytes = 16;
+        config.min_crack_players = 64;
+        config.batch_hz = 30;
+        config.client_ping_interval = 25;
+        config.client_idle_timeout = 90;
+        let config = Arc::new(config);
+        let state = NodeState::new(config, GamesHandle::new(vec!["generic".into()]));
+        let batcher = tokio::spawn(relay_loop(state.clone()));
+        let app = axum::Router::new().route("/ws", axum::routing::get(ws_client)).with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let url = format!("ws://{addr}/ws");
+        let (mut a, _) = connect_async(url.as_str()).await.unwrap();
+        let (mut b, _) = connect_async(url.as_str()).await.unwrap();
+        let (mut legacy, _) = connect_async(url.as_str()).await.unwrap();
+        for socket in [&mut a, &mut b] {
+            send(socket,"hello",json!({"game_id":"generic","lobby_controls":true,"chat_v1":true,"voice_v1":true})).await;
+            assert_eq!(receive(socket,"hello_ack").await["lobby_controls"],true);
+        }
+        send(&mut legacy,"hello",json!({"game_id":"generic"})).await;
+        assert!(receive(&mut legacy,"hello_ack").await.get("lobby_controls").is_none());
+        send(&mut a,"create_lobby",json!({"game_id":"generic","public":true,"mode":"host","name":"Coop"})).await;
+        let state = receive(&mut a,"lobby_state").await;
+        assert_eq!(state["mode"],"host");
+        let id = &state["lobby_id"];
+        let join = json!({"game_id":"generic","room_id":id});
+        send(&mut legacy,"join",join.clone()).await;
+        assert_eq!(receive(&mut legacy,"error").await["code"],"lobby_not_found");
+        send(&mut b,"join",join.clone()).await;
+        let peer = receive(&mut b,"lobby_info").await;
+        assert_eq!(receive(&mut b,"lobby_state").await["host_uid"],state["owner_uid"]);
+        let target = json!({"lobby_id":id,"player_uid":peer["player_uid"]});
+        assert_eq!(state["voice_v1"],true);
+        send(&mut a,"ban_voice",target.clone()).await;
+        assert_eq!(receive(&mut b,"lobby_state").await["voice_banned"],true);
+        assert_eq!(receive(&mut a,"ban_list").await["voice"][0]["player_uid"],peer["player_uid"]);
+        b.send(WireMessage::Binary(vec![5, 1])).await.unwrap();
+        send(&mut b, "ping", json!({"ts":1})).await;
+        receive(&mut b,"pong").await;
+        send(&mut a,"unban_voice",target.clone()).await;
+        assert_eq!(receive(&mut b,"lobby_state").await["voice_banned"],false);
+        b.send(WireMessage::Binary(vec![5, 2])).await.unwrap();
+        let voice = receive_binary(&mut a).await;
+        let uid = peer["player_uid"].as_str().unwrap().as_bytes();
+        assert_eq!(voice, [&[6,uid.len() as u8][..],uid,&[2]].concat());
+        let chat = json!({"lobby_id":id,"from":"fake","text":"Salut"});
+        send(&mut b,"chat",chat.clone()).await;
+        assert_eq!(receive(&mut a,"chat_message").await["from"],peer["player_uid"]);
+        send(&mut b,"chat",chat.clone()).await;
+        assert_eq!(receive(&mut b,"error").await["code"],"chat_rate");
+        send(&mut b,"list_bans",target.clone()).await;
+        assert_eq!(receive(&mut b,"error").await["code"],"not_owner");
+        send(&mut a,"ban_chat",target.clone()).await;
+        assert_eq!(receive(&mut b,"lobby_state").await["chat_banned"],true);
+        assert_eq!(receive(&mut a,"ban_list").await["chat"][0]["player_uid"],peer["player_uid"]);
+        send(&mut b,"chat",chat).await;
+        assert_eq!(receive(&mut b,"error").await["code"],"chat_banned");
+        send(&mut b,"relay",json!({"lobby_id":id,"data":{"t":"chat"}})).await;
+        assert_eq!(receive(&mut b,"error").await["code"],"use_chat");
+        send(&mut a,"unban_chat",target.clone()).await;
+        assert_eq!(receive(&mut b,"lobby_state").await["chat_banned"],false);
+        assert_eq!(receive(&mut a,"ban_list").await["chat"],json!([]));
+        send(&mut a,"ban_player",json!({"lobby_id":id,"player_uid":peer["player_uid"]})).await;
+        assert_eq!(receive(&mut b,"kicked").await["reason"],"banned");
+        send(&mut b,"join",join.clone()).await;
+        assert_eq!(receive(&mut b,"error").await["code"],"lobby_banned");
+        assert_eq!(receive(&mut a,"ban_list").await["players"][0]["player_uid"],peer["player_uid"]);
+        send(&mut a,"unban_player",target).await;
+        assert_eq!(receive(&mut a,"ban_list").await["players"],json!([]));
+        send(&mut b,"join",join).await;
+        assert_eq!(receive(&mut b,"lobby_info").await["player_uid"],peer["player_uid"]);
+        server.abort();
+        batcher.abort();
     }
 
     #[tokio::test]

@@ -4,6 +4,7 @@ mod lobby;
 mod main_client;
 mod metrics;
 mod relay;
+mod shutdown;
 
 use std::sync::Arc;
 
@@ -52,7 +53,7 @@ async fn main() {
     if config.http_status {
         app = app.route("/healthz", get(health)).route("/health", get(health)).route("/status", get(status));
     }
-    let app = app.with_state(state);
+    let app = app.with_state(state.clone());
 
     let listener = tokio::net::TcpListener::bind(&config.listen)
         .await
@@ -65,7 +66,10 @@ async fn main() {
         config.trust
     );
 
-    axum::serve(listener, app).await.expect("serveur node");
+    tokio::select! {
+        result = async { axum::serve(listener, app).await } => result.expect("serveur node"),
+        _ = shutdown::wait(state) => {}
+    }
 }
 
 async fn health() -> impl axum::response::IntoResponse {

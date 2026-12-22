@@ -6,6 +6,8 @@ pub const RELAY: u8 = 0x01;
 pub const DATA_RELAY: u8 = 0x02;
 pub const COALESCED: u8 = 0x03;
 pub const DATA_RELAY_BATCH: u8 = 0x04;
+pub const VOICE: u8 = 0x05;
+pub const VOICE_FROM: u8 = 0x06;
 
 // Keep aggregate frames manageable, even on a node with unlimited lobby capacity.
 const MAX_BATCH_FRAME: usize = 1024 * 1024;
@@ -13,12 +15,14 @@ const MAX_BATCH_FRAME: usize = 1024 * 1024;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Caps {
     pub binary: bool,
+    pub voice: bool,
     pub batch: bool,
 }
 
 impl Caps {
     pub fn from_hello(payload: &Value) -> Self {
         Self {
+            voice: payload["lobby_controls"] == true && payload["voice_v1"] == true,
             binary: payload.get("binary").and_then(Value::as_bool) == Some(true),
             batch: payload.get("batch").and_then(Value::as_bool) == Some(true),
         }
@@ -46,9 +50,13 @@ pub fn json_single(lobby_id: &str, uid: &str, data: &str) -> String {
 
 // UID length is in bytes, not Unicode scalar values.
 pub fn binary_single(uid: &str, data: &[u8]) -> Option<Bytes> {
+    binary_from(DATA_RELAY, uid, data)
+}
+
+pub fn binary_from(kind: u8, uid: &str, data: &[u8]) -> Option<Bytes> {
     let len = u8::try_from(uid.len()).ok()?;
     let mut out = Vec::with_capacity(2 + uid.len() + data.len());
-    out.extend_from_slice(&[DATA_RELAY, len]);
+    out.extend_from_slice(&[kind, len]);
     out.extend_from_slice(uid.as_bytes());
     out.extend_from_slice(data);
     Some(out.into())

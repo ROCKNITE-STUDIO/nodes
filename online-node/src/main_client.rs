@@ -328,6 +328,14 @@ impl MainApi {
         }
     }
 
+    pub async fn redeem_invite(&self, token: &str, game: &str, id: &str) -> Option<(String,String)> {
+        if id.len() != 36 { return None; }
+        let url = reqwest::Url::parse(&self.config.main_validate_url).ok()?.join("redeem-invite").ok()?;
+        self.client.post(url).header("X-Node-Key", &self.config.key)
+            .json(&serde_json::json!({"token":token,"game_id":game,"id":id,"node_id":self.config.node_id}))
+            .send().await.ok()?.error_for_status().ok()?.json::<MainEnvelope<(String,String)>>().await.ok()?.data
+    }
+
     /// Valide un token ONLINE. Ne transmet aucune information sensible de plus
     /// que le strict nécessaire.
     pub async fn validate(
